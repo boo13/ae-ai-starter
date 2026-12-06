@@ -355,40 +355,65 @@
         var targetDir = pathInput.text;
         if (!targetDir) return;
 
-        // Ensure target directory exists
+        var isWin = ($.os.indexOf("Win") !== -1);
+        var sep = isWin ? "\\" : "/";
+
+        // Ensure target directory exists. Folder.create() returns false
+        // instead of throwing, so check the result.
         var targetFolder = new Folder(targetDir);
-        if (!targetFolder.exists) {
-            try {
-                targetFolder.create();
-            } catch (e) {
-                alert("Could not create target folder:\n" + targetDir + "\n\n" + e.toString());
-                return;
-            }
+        if (!targetFolder.exists && !targetFolder.create()) {
+            alert(
+                "Could not create target folder:\n" + targetDir + "\n\n" +
+                (isWin
+                    ? "This folder usually needs administrator rights. Try running After Effects as administrator."
+                    : "Check that you have permission to write there.")
+            );
+            return;
         }
 
-        var linkDest = targetDir + "/" + sourceFile.displayName;
+        // Use the platform's native separator so mklink gets a clean Windows path.
+        var linkDest = targetFolder.fsName + sep + sourceFile.displayName;
+        var linkFile = new File(linkDest);
 
+        var manualCmd = isWin
+            ? 'mklink "' + linkDest + '" "' + sourceFile.fsName + '"'
+            : 'sudo ln -sf "' + sourceFile.fsName + '" "' + linkDest + '"';
+
+        // system.callSystem never throws when the command fails, so verify the
+        // link actually exists afterwards instead of assuming success.
+        var output = "";
         try {
-            if ($.os.indexOf("Mac") !== -1 || $.os.indexOf("mac") !== -1) {
+            if (!isWin) {
                 // Use osascript with administrator privileges so macOS prompts
                 // for a password — required because the ScriptUI Panels folder
                 // is owned by root and system.callSystem runs as the current user.
                 var shellCmd = 'ln -sf \\"' + sourceFile.fsName + '\\" \\"' + linkDest + '\\"';
                 var cmd = "osascript -e 'do shell script \"" + shellCmd + "\" with administrator privileges'";
-                system.callSystem(cmd);
-                alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
+                output = system.callSystem(cmd);
             } else {
-                // Windows: use mklink
-                var winCmd = 'cmd /c mklink "' + linkDest + '" "' + sourceFile.fsName + '"';
-                system.callSystem(winCmd);
-                alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
+                // mklink fails if the link already exists (e.g. re-running setup),
+                // so remove an existing file first.
+                if (linkFile.exists) {
+                    linkFile.remove();
+                }
+                // mklink needs administrator rights, or Developer Mode on Windows 10+.
+                var winCmd = 'cmd /c mklink "' + linkDest + '" "' + sourceFile.fsName + '" 2>&1';
+                output = system.callSystem(winCmd);
             }
         } catch (e) {
+            output = e.toString();
+        }
+
+        if (new File(linkDest).exists) {
+            alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
+        } else {
             alert(
                 "Could not create symlink.\n\n" +
-                "You can manually create it by running:\n" +
-                'ln -s "' + sourceFile.fsName + '" "' + linkDest + '"\n\n' +
-                "Error: " + e.toString()
+                (isWin
+                    ? "On Windows this needs administrator rights (or Developer Mode). Open Command Prompt as administrator and run:\n"
+                    : "You can create it manually in Terminal:\n") +
+                manualCmd + "\n\n" +
+                (output ? "Details: " + output : "")
             );
         }
     }
