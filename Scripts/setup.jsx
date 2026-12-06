@@ -17,6 +17,7 @@
  */
 
 #include "lib/io.jsxinc"
+#include "lib/symlink.jsxinc"
 
 (function () {
     // ------------------------------------------------------------------
@@ -355,40 +356,39 @@
         var targetDir = pathInput.text;
         if (!targetDir) return;
 
-        // Ensure target directory exists
+        var isWin = symlinkIsWindows($.os);
+
+        // Ensure target directory exists. Folder.create() returns false
+        // instead of throwing, so check the result.
         var targetFolder = new Folder(targetDir);
-        if (!targetFolder.exists) {
-            try {
-                targetFolder.create();
-            } catch (e) {
-                alert("Could not create target folder:\n" + targetDir + "\n\n" + e.toString());
-                return;
-            }
+        if (!targetFolder.exists && !targetFolder.create()) {
+            alert(
+                "Could not create target folder:\n" + targetDir + "\n\n" +
+                (isWin
+                    ? "This folder usually needs administrator rights. Try running After Effects as administrator."
+                    : "Check that you have permission to write there.")
+            );
+            return;
         }
 
-        var linkDest = targetDir + "/" + sourceFile.displayName;
+        // Path building, repeat-run handling and success checks live in
+        // lib/symlink.jsxinc and are covered by tests/test_symlink.jsx.
+        var result = createPanelSymlink($.os, targetFolder.fsName, sourceFile.fsName, sourceFile.displayName, {
+            exists: function (p) { return new File(p).exists; },
+            remove: function (p) { return new File(p).remove(); },
+            callSystem: function (cmd) { return system.callSystem(cmd); }
+        });
 
-        try {
-            if ($.os.indexOf("Mac") !== -1 || $.os.indexOf("mac") !== -1) {
-                // Use osascript with administrator privileges so macOS prompts
-                // for a password — required because the ScriptUI Panels folder
-                // is owned by root and system.callSystem runs as the current user.
-                var shellCmd = 'ln -sf \\"' + sourceFile.fsName + '\\" \\"' + linkDest + '\\"';
-                var cmd = "osascript -e 'do shell script \"" + shellCmd + "\" with administrator privileges'";
-                system.callSystem(cmd);
-                alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
-            } else {
-                // Windows: use mklink
-                var winCmd = 'cmd /c mklink "' + linkDest + '" "' + sourceFile.fsName + '"';
-                system.callSystem(winCmd);
-                alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
-            }
-        } catch (e) {
+        if (result.ok) {
+            alert("Symlink created!\n\n" + result.linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
+        } else {
             alert(
                 "Could not create symlink.\n\n" +
-                "You can manually create it by running:\n" +
-                'ln -s "' + sourceFile.fsName + '" "' + linkDest + '"\n\n' +
-                "Error: " + e.toString()
+                (isWin
+                    ? "On Windows this needs administrator rights (or Developer Mode). Open Command Prompt as administrator and run:\n"
+                    : "You can create it manually in Terminal:\n") +
+                result.manualCmd + "\n\n" +
+                (result.output ? "Details: " + result.output : "")
             );
         }
     }

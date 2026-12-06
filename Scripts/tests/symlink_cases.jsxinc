@@ -1,0 +1,190 @@
+/**
+ * symlink_cases.jsxinc
+ * ------------------------------------------------------------------------
+ * Test cases for Scripts/lib/symlink.jsxinc, shared by the After Effects
+ * runner (test_symlink.jsx) and the Node/CI runner (run_node_tests.js).
+ *
+ * Uses a fake file system that mimics mklink and ln -sf, so Windows
+ * behavior is tested on any machine.
+ *
+ * ES3/ExtendScript compatible.
+ */
+
+function registerSymlinkTests(addTest, assert) {
+    var WIN = "Windows/10.0";
+    var MAC = "Macintosh OS 14.5.0/64";
+    var WIN_PANELS = "C:\\Program Files\\Adobe\\Adobe After Effects 2026\\Support Files\\Scripts\\ScriptUI Panels";
+    var WIN_SOURCE = "C:\\Users\\Randy\\ae-ai-starter\\Scripts\\panel\\My Panel.jsx";
+    var WIN_LINK = WIN_PANELS + "\\My Panel.jsx";
+    var MAC_PANELS = "/Applications/Adobe After Effects 2026/Scripts/ScriptUI Panels";
+    var MAC_SOURCE = "/Users/randy/ae-ai-starter/Scripts/panel/My Panel.jsx";
+    var MAC_LINK = MAC_PANELS + "/My Panel.jsx";
+
+    /**
+     * Fake fs. opts:
+     *   isWin         mimic mklink (fails if the link exists) vs ln -sf (overwrites)
+     *   existing      array of paths that already exist
+     *   denied        command fails like a non-admin mklink
+     *   removeFails   remove() leaves the file in place
+     *   throws        callSystem throws
+     */
+    function makeFakeFs(linkDest, opts) {
+        var fs = { files: {}, calls: [], removed: [] };
+        var i;
+        if (opts.existing) {
+            for (i = 0; i < opts.existing.length; i++) {
+                fs.files[opts.existing[i]] = true;
+            }
+        }
+        fs.exists = function (p) {
+            return fs.files[p] === true;
+        };
+        fs.remove = function (p) {
+            fs.removed.push(p);
+            if (opts.removeFails) return false;
+            delete fs.files[p];
+            return true;
+        };
+        fs.callSystem = function (cmd) {
+            fs.calls.push(cmd);
+            if (opts.throws) throw new Error("callSystem exploded");
+            if (opts.denied) {
+                return opts.isWin
+                    ? "You do not have sufficient privilege to perform this operation."
+                    : "ln: Permission denied";
+            }
+            if (opts.isWin && fs.files[linkDest] === true) {
+                return "Cannot create a file when that file already exists.";
+            }
+            fs.files[linkDest] = true;
+            return opts.isWin ? "symbolic link created for " + linkDest : "";
+        };
+        return fs;
+    }
+
+    function contains(haystack, needle) {
+        return String(haystack).indexOf(needle) !== -1;
+    }
+
+    // ---- OS detection ----
+
+    addTest("symlinkIsWindows detects Windows $.os strings", function () {
+        assert(symlinkIsWindows("Windows/10.0") === true, "Windows/10.0 should be Windows");
+        assert(symlinkIsWindows("Windows/64 6.2 Service Pack 0") === true, "older format should be Windows");
+    });
+
+    addTest("symlinkIsWindows rejects macOS and empty strings", function () {
+        assert(symlinkIsWindows(MAC) === false, "macOS should not be Windows");
+        assert(symlinkIsWindows("") === false, "empty should not be Windows");
+        assert(symlinkIsWindows(null) === false, "null should not be Windows");
+    });
+
+    // ---- Windows path handling ----
+
+    addTest("Windows link path uses backslashes only", function () {
+        var plan = symlinkPlan(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx");
+        assert(plan.linkDest === WIN_LINK, "Expected " + WIN_LINK + " but got " + plan.linkDest);
+        assert(!contains(plan.linkDest, "/"), "Link path must not contain forward slashes");
+    });
+
+    addTest("Windows forward-slash folder input is normalized", function () {
+        var plan = symlinkPlan(WIN, WIN_PANELS.replace(/\\/g, "/"), WIN_SOURCE, "My Panel.jsx");
+        assert(plan.linkDest === WIN_LINK, "Got " + plan.linkDest);
+    });
+
+    addTest("Windows mixed-separator folder input is normalized", function () {
+        var mixed = "C:\\Program Files\\Adobe/Adobe After Effects 2026/Support Files\\Scripts/ScriptUI Panels";
+        var plan = symlinkPlan(WIN, mixed, WIN_SOURCE, "My Panel.jsx");
+        assert(plan.linkDest === WIN_LINK, "Got " + plan.linkDest);
+    });
+
+    addTest("Windows trailing separator is not doubled", function () {
+        var a = symlinkPlan(WIN, WIN_PANELS + "\\", WIN_SOURCE, "My Panel.jsx");
+        var b = symlinkPlan(WIN, WIN_PANELS + "/", WIN_SOURCE, "My Panel.jsx");
+        assert(a.linkDest === WIN_LINK, "Backslash: got " + a.linkDest);
+        assert(b.linkDest === WIN_LINK, "Slash: got " + b.linkDest);
+    });
+
+    addTest("Windows source path is normalized", function () {
+        var plan = symlinkPlan(WIN, WIN_PANELS, WIN_SOURCE.replace(/\\/g, "/"), "My Panel.jsx");
+        assert(plan.source === WIN_SOURCE, "Got " + plan.source);
+    });
+
+    addTest("Windows mklink command quotes paths, link first, captures errors", function () {
+        var plan = symlinkPlan(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx");
+        var expected = 'cmd /c mklink "' + WIN_LINK + '" "' + WIN_SOURCE + '" 2>&1';
+        assert(plan.command === expected, "Got " + plan.command);
+    });
+
+    addTest("Windows manual fallback is mklink, not ln", function () {
+        var plan = symlinkPlan(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx");
+        assert(plan.manualCmd === 'mklink "' + WIN_LINK + '" "' + WIN_SOURCE + '"', "Got " + plan.manualCmd);
+        assert(!contains(plan.manualCmd, "ln -s"), "Windows fallback must not suggest ln");
+    });
+
+    addTest("macOS link path uses forward slashes and ln -sf", function () {
+        var plan = symlinkPlan(MAC, MAC_PANELS, MAC_SOURCE, "My Panel.jsx");
+        assert(plan.linkDest === MAC_LINK, "Got " + plan.linkDest);
+        assert(contains(plan.command, "ln -sf"), "Mac command should use ln -sf");
+        assert(contains(plan.command, "with administrator privileges"), "Mac command should prompt for admin");
+        assert(plan.manualCmd === 'sudo ln -sf "' + MAC_SOURCE + '" "' + MAC_LINK + '"', "Got " + plan.manualCmd);
+    });
+
+    // ---- Repeat-run behavior ----
+
+    addTest("Windows first run creates the link without removing anything", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true });
+        var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === true, "First run should succeed. Output: " + r.output);
+        assert(fs.removed.length === 0, "Nothing should be removed on first run");
+        assert(fs.calls.length === 1, "mklink should run once");
+    });
+
+    addTest("Windows second run replaces the existing link", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true, existing: [WIN_LINK] });
+        var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === true, "Second run should succeed. Output: " + r.output);
+        assert(fs.removed.length === 1 && fs.removed[0] === WIN_LINK, "Existing link should be removed first");
+        assert(!contains(r.output, "already exists"), "mklink should not hit 'already exists'");
+    });
+
+    addTest("Windows setup can run three times in a row", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true });
+        for (var i = 1; i <= 3; i++) {
+            var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+            assert(r.ok === true, "Run " + i + " should succeed. Output: " + r.output);
+        }
+        assert(fs.calls.length === 3, "mklink should run once per run");
+        assert(fs.removed.length === 2, "Runs 2 and 3 should each replace the link");
+    });
+
+    addTest("Windows reports failure when the existing file can't be removed", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true, existing: [WIN_LINK], removeFails: true });
+        var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === false, "Should not report success over a stale file");
+        assert(fs.calls.length === 0, "mklink should not run");
+        assert(contains(r.output, "Could not replace"), "Output should explain. Got: " + r.output);
+    });
+
+    addTest("Windows without admin rights reports failure, not success", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true, denied: true });
+        var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === false, "Non-admin mklink must not report success");
+        assert(contains(r.output, "sufficient privilege"), "mklink's message should be passed through");
+        assert(contains(r.manualCmd, "mklink"), "Manual mklink command should be offered");
+    });
+
+    addTest("macOS repeat run relies on ln -sf and removes nothing", function () {
+        var fs = makeFakeFs(MAC_LINK, { isWin: false, existing: [MAC_LINK] });
+        var r = createPanelSymlink(MAC, MAC_PANELS, MAC_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === true, "Mac repeat run should succeed");
+        assert(fs.removed.length === 0, "Mac should not remove the existing link");
+    });
+
+    addTest("A throwing system call is reported as a failure", function () {
+        var fs = makeFakeFs(WIN_LINK, { isWin: true, throws: true });
+        var r = createPanelSymlink(WIN, WIN_PANELS, WIN_SOURCE, "My Panel.jsx", fs);
+        assert(r.ok === false, "Should fail");
+        assert(contains(r.output, "callSystem exploded"), "Error should be in output. Got: " + r.output);
+    });
+}
