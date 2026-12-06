@@ -1,0 +1,117 @@
+/**
+ * symlink.jsxinc
+ * ------------------------------------------------------------------------
+ * Path building and install logic for linking a generated panel into
+ * After Effects' ScriptUI Panels folder.
+ *
+ * This file makes no After Effects or file-system calls itself. The caller
+ * passes those in (see createPanelSymlink), so the logic can be tested
+ * anywhere: inside AE (Scripts/tests/test_symlink.jsx) or in Node/CI
+ * (Scripts/tests/run_node_tests.js).
+ *
+ * All code is ES3/ExtendScript compatible.
+ */
+
+/** True when $.os (or any OS string) describes Windows. */
+function symlinkIsWindows(osString) {
+    return String(osString || "").indexOf("Win") !== -1;
+}
+
+/**
+ * Joins a folder and file name with the platform's native separator.
+ * On Windows, forward slashes are converted to backslashes so mklink never
+ * sees a mixed path. Trailing separators on the folder are not doubled.
+ */
+function symlinkJoinPath(dirPath, fileName, isWin) {
+    var sep = isWin ? "\\" : "/";
+    var dir = String(dirPath || "");
+    if (isWin) {
+        dir = dir.replace(/\//g, "\\");
+    }
+    while (dir.length > 1) {
+        var last = dir.charAt(dir.length - 1);
+        if (last === "\\" || last === "/") {
+            dir = dir.substring(0, dir.length - 1);
+        } else {
+            break;
+        }
+    }
+    if (dir === sep) {
+        return sep + fileName;
+    }
+    return dir + sep + fileName;
+}
+
+/**
+ * Works out the link path, the command to run, and the command to show the
+ * user if they need to create the link by hand.
+ */
+function symlinkPlan(osString, targetDir, sourcePath, fileName) {
+    var isWin = symlinkIsWindows(osString);
+    var linkDest = symlinkJoinPath(targetDir, fileName, isWin);
+    var source = String(sourcePath || "");
+    if (isWin) {
+        source = source.replace(/\//g, "\\");
+    }
+
+    var command;
+    var manualCmd;
+    if (isWin) {
+        // mklink needs administrator rights, or Developer Mode on Windows 10+.
+        // 2>&1 captures its error text so it can be shown to the user.
+        command = 'cmd /c mklink "' + linkDest + '" "' + source + '" 2>&1';
+        manualCmd = 'mklink "' + linkDest + '" "' + source + '"';
+    } else {
+        // osascript with administrator privileges so macOS prompts for a
+        // password: the ScriptUI Panels folder is owned by root.
+        var shellCmd = 'ln -sf \\"' + source + '\\" \\"' + linkDest + '\\"';
+        command = "osascript -e 'do shell script \"" + shellCmd + "\" with administrator privileges'";
+        manualCmd = 'sudo ln -sf "' + source + '" "' + linkDest + '"';
+    }
+
+    return {
+        isWin: isWin,
+        linkDest: linkDest,
+        source: source,
+        command: command,
+        manualCmd: manualCmd
+    };
+}
+
+/**
+ * Creates the panel symlink and reports whether it really exists afterwards.
+ *
+ * fs must provide:
+ *   exists(path)     -> Boolean
+ *   remove(path)     -> Boolean (false if it could not be removed)
+ *   callSystem(cmd)  -> String output (system.callSystem in AE)
+ *
+ * Returns the plan plus { ok: Boolean, output: String }.
+ *
+ * Repeat runs: mklink refuses to overwrite, so on Windows an existing file at
+ * the link path is removed first. On macOS, ln -sf overwrites by itself.
+ */
+function createPanelSymlink(osString, targetDir, sourcePath, fileName, fs) {
+    var plan = symlinkPlan(osString, targetDir, sourcePath, fileName);
+    var output = "";
+
+    try {
+        if (plan.isWin && fs.exists(plan.linkDest)) {
+            fs.remove(plan.linkDest);
+            if (fs.exists(plan.linkDest)) {
+                plan.ok = false;
+                plan.output = "Could not replace the existing file at " + plan.linkDest;
+                return plan;
+            }
+        }
+        output = fs.callSystem(plan.command) || "";
+    } catch (e) {
+        output = e.toString();
+    }
+
+    // system.callSystem never throws when the command fails, so success is
+    // judged by whether the link exists, not by the command returning.
+    plan.output = String(output);
+    plan.ok = fs.exists(plan.linkDest) === true;
+    return plan;
+}

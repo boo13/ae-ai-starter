@@ -17,6 +17,7 @@
  */
 
 #include "lib/io.jsxinc"
+#include "lib/symlink.jsxinc"
 
 (function () {
     // ------------------------------------------------------------------
@@ -355,8 +356,7 @@
         var targetDir = pathInput.text;
         if (!targetDir) return;
 
-        var isWin = ($.os.indexOf("Win") !== -1);
-        var sep = isWin ? "\\" : "/";
+        var isWin = symlinkIsWindows($.os);
 
         // Ensure target directory exists. Folder.create() returns false
         // instead of throwing, so check the result.
@@ -371,49 +371,24 @@
             return;
         }
 
-        // Use the platform's native separator so mklink gets a clean Windows path.
-        var linkDest = targetFolder.fsName + sep + sourceFile.displayName;
-        var linkFile = new File(linkDest);
+        // Path building, repeat-run handling and success checks live in
+        // lib/symlink.jsxinc and are covered by tests/test_symlink.jsx.
+        var result = createPanelSymlink($.os, targetFolder.fsName, sourceFile.fsName, sourceFile.displayName, {
+            exists: function (p) { return new File(p).exists; },
+            remove: function (p) { return new File(p).remove(); },
+            callSystem: function (cmd) { return system.callSystem(cmd); }
+        });
 
-        var manualCmd = isWin
-            ? 'mklink "' + linkDest + '" "' + sourceFile.fsName + '"'
-            : 'sudo ln -sf "' + sourceFile.fsName + '" "' + linkDest + '"';
-
-        // system.callSystem never throws when the command fails, so verify the
-        // link actually exists afterwards instead of assuming success.
-        var output = "";
-        try {
-            if (!isWin) {
-                // Use osascript with administrator privileges so macOS prompts
-                // for a password — required because the ScriptUI Panels folder
-                // is owned by root and system.callSystem runs as the current user.
-                var shellCmd = 'ln -sf \\"' + sourceFile.fsName + '\\" \\"' + linkDest + '\\"';
-                var cmd = "osascript -e 'do shell script \"" + shellCmd + "\" with administrator privileges'";
-                output = system.callSystem(cmd);
-            } else {
-                // mklink fails if the link already exists (e.g. re-running setup),
-                // so remove an existing file first.
-                if (linkFile.exists) {
-                    linkFile.remove();
-                }
-                // mklink needs administrator rights, or Developer Mode on Windows 10+.
-                var winCmd = 'cmd /c mklink "' + linkDest + '" "' + sourceFile.fsName + '" 2>&1';
-                output = system.callSystem(winCmd);
-            }
-        } catch (e) {
-            output = e.toString();
-        }
-
-        if (new File(linkDest).exists) {
-            alert("Symlink created!\n\n" + linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
+        if (result.ok) {
+            alert("Symlink created!\n\n" + result.linkDest + "\n\nRestart After Effects to see the panel in the Window menu.");
         } else {
             alert(
                 "Could not create symlink.\n\n" +
                 (isWin
                     ? "On Windows this needs administrator rights (or Developer Mode). Open Command Prompt as administrator and run:\n"
                     : "You can create it manually in Terminal:\n") +
-                manualCmd + "\n\n" +
-                (output ? "Details: " + output : "")
+                result.manualCmd + "\n\n" +
+                (result.output ? "Details: " + result.output : "")
             );
         }
     }
